@@ -474,14 +474,24 @@
       changed = true;
       const existingHasUsage = (existing.usageSlots || []).some((v) => v);
       const recHasUsage = (rec.usageSlots || []).some((v) => v);
+      let survivor;
       if (!existingHasUsage && recHasUsage) {
         const idx = keep.indexOf(existing);
         keep[idx] = rec;
         byName.set(name, rec);
+        survivor = rec;
       } else {
+        survivor = existing;
         ["team", "position", "hireDate", "tenure"].forEach((f) => {
           if (!existing[f] && rec[f]) existing[f] = rec[f];
         });
+      }
+      // 퇴사 처리(resignDate)는 둘 중 하나에만 있어도 절대 사라지면 안 된다 — 버려지는 쪽에만
+      // resignDate가 있으면 살아남는 쪽으로 옮긴다. 안 그러면 퇴사자가 병합 과정에서 재직자
+      // 레코드에 덮여 다시 재직 중으로 원복돼버린다.
+      if (!survivor.resignDate) {
+        const other = survivor === existing ? rec : existing;
+        if (other.resignDate) survivor.resignDate = other.resignDate;
       }
     });
     if (changed) {
