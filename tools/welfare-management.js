@@ -429,14 +429,30 @@
       }
     }
     let parsed = null;
+    let corrupted = false;
     if (stored) {
-      try { parsed = JSON.parse(stored); } catch { parsed = null; }
+      try { parsed = JSON.parse(stored); } catch { parsed = null; corrupted = true; }
     }
     // 빈 배열이 저장돼 있어도(롤오버 기능 생기기 전에 빈 채로 저장된 연도) "아직 초기화 안 됨"으로
     // 보고 롤오버를 다시 시도한다 — 그래야 예전에 한 번 빈 채로 열어본 연도도 자동으로 채워진다.
     const hasRealData = Array.isArray(parsed) && parsed.length > 0;
     if (hasRealData) {
       data.leave = parsed;
+    } else if (corrupted) {
+      // 저장된 값은 있었는데 JSON 파싱이 깨진 경우 — 절대 기본값으로 자동 저장하지 않는다.
+      // 원본을 별도 키로 보존하고 사용자에게 알린다(복지포인트 쪽과 동일한 안전장치,
+      // 2026-08-31 사고 이후 추가).
+      const savedAsKey = key + "__corrupted_" + Date.now();
+      localStorage.setItem(savedAsKey, stored);
+      data.leave = [];
+      data.leaveLoadError = savedAsKey;
+      alert(
+        "연차내역 저장 데이터를 읽는 데 실패했습니다(형식이 깨짐). 데이터를 보호하기 위해 자동으로 " +
+        "덮어쓰지 않았고, 원본은 브라우저 저장소의 '" + savedAsKey + "' 키에 그대로 남겨뒀습니다. " +
+        "화면은 일단 빈 상태로 보이지만 저장은 되지 않으니, 이 상태로 다른 작업을 하지 말고 " +
+        "개발자에게 알려주세요."
+      );
+      return;
     } else if (year === 2026) {
       data.leave = DEFAULT_LEAVE_DATA.map((d) => Object.assign(blankLeaveRecord(), d));
     } else {
@@ -709,12 +725,32 @@
       }
     }
     let parsed = null;
+    let corrupted = false;
     if (stored) {
-      try { parsed = JSON.parse(stored); } catch { parsed = null; }
+      try { parsed = JSON.parse(stored); } catch { parsed = null; corrupted = true; }
     }
     const hasRealData = Array.isArray(parsed) && parsed.length > 0;
     if (hasRealData) {
       data.points = parsed;
+    } else if (corrupted) {
+      // 저장된 값은 있었는데 JSON 파싱이 깨진 경우 — 절대 빈 값으로 자동 저장하지 않는다.
+      // 원본 문자열을 별도 키로 그대로 보존해두고 사용자에게 알려서, 복구를 시도할 수 있게 한다.
+      // (2026-08-31 복지포인트가 이유 없이 비었던 사고의 유력한 원인 후보가 바로 이 경로에서
+      // 조용히 자동 저장해버리는 것이었음 — 다시는 이 경로로 데이터가 사라지지 않게 막는다.)
+      const savedAsKey = key + "__corrupted_" + Date.now();
+      localStorage.setItem(savedAsKey, stored);
+      data.points = [];
+      data.pointsLoadError = savedAsKey;
+      alert(
+        "복지포인트 저장 데이터를 읽는 데 실패했습니다(형식이 깨짐). 데이터를 보호하기 위해 자동으로 " +
+        "덮어쓰지 않았고, 원본은 브라우저 저장소의 '" + savedAsKey + "' 키에 그대로 남겨뒀습니다. " +
+        "화면은 일단 빈 상태로 보이지만 저장은 되지 않으니, 이 상태로 다른 작업을 하지 말고 " +
+        "개발자에게 알려주세요."
+      );
+      // corrupted면 아래 마이그레이션/정리 함수들(내부적으로 savePoints를 호출할 수 있음)을
+      // 아예 건너뛴다 — 손상된 원본을 빈 배열로 확정 저장해버리는 경로를 완전히 막기 위함.
+      data.points.forEach(recalcPoints);
+      return;
     } else if (year === 2026) {
       data.points = [];
     } else {
@@ -749,8 +785,50 @@
     }
   }
 
-  function saveLeave() { localStorage.setItem(leaveStorageKey(currentYear), JSON.stringify(data.leave)); }
-  function savePoints() { localStorage.setItem(pointsStorageKey(currentYear), JSON.stringify(data.points)); }
+  // ── 저장 전 백업 ─────────────────────────────────────────
+  // 2026-08-31 복지포인트 소실 사고 이후 추가: 저장할 때마다 "덮어쓰이기 직전 값"을 별도 키에
+  // 최대 BACKUP_MAX개까지 순환 보관한다. 저장 로직 자체에 버그가 생기거나(그날처럼 원인을
+  // 특정 못하는 경우 포함) 잘못 입력해 지워도, 여기서 이전 상태로 되돌릴 수 있게 하기 위함 —
+  // "절대 지워지지 않게" 해달라는 요청에 대한 안전망. 백업 저장 자체가 실패해도(용량 초과 등)
+  // 원래 저장은 막지 않는다.
+  const BACKUP_MAX = 20;
+  function backupKeyFor(storageKey) { return storageKey + "__backups"; }
+  function pushBackup(storageKey) {
+    try {
+      const prevRaw = localStorage.getItem(storageKey);
+      if (!prevRaw) return; // 이전에 저장된 값이 없었으면(최초 저장) 백업할 것도 없음
+      const bKey = backupKeyFor(storageKey);
+      let list;
+      try { list = JSON.parse(localStorage.getItem(bKey) || "[]"); } catch { list = []; }
+      if (!Array.isArray(list)) list = [];
+      // 직전 백업과 내용이 완전히 같으면(연속 저장으로 실질 변경 없음) 중복 저장하지 않는다.
+      if (list.length && list[list.length - 1].data === prevRaw) return;
+      list.push({ t: Date.now(), data: prevRaw });
+      while (list.length > BACKUP_MAX) list.shift();
+      localStorage.setItem(bKey, JSON.stringify(list));
+    } catch (e) {
+      console.error("백업 저장 실패(무시하고 계속 진행):", e);
+    }
+  }
+  function listBackups(storageKey) {
+    try {
+      const list = JSON.parse(localStorage.getItem(backupKeyFor(storageKey)) || "[]");
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveLeave() {
+    const key = leaveStorageKey(currentYear);
+    pushBackup(key);
+    localStorage.setItem(key, JSON.stringify(data.leave));
+  }
+  function savePoints() {
+    const key = pointsStorageKey(currentYear);
+    pushBackup(key);
+    localStorage.setItem(key, JSON.stringify(data.points));
+  }
   function saveYear(y) { currentYear = y; localStorage.setItem(STORAGE_KEYS.year, String(y)); }
 
   // ── 업로드 파일 파싱 (SheetJS) ──────────────────────────
@@ -1762,6 +1840,7 @@
       points: root.querySelector("#wf-panel-points"),
     };
     const headerControls = root.querySelector("#wf-header-controls");
+    const backupPanel = root.querySelector("#wf-backup-panel");
     // 상단 컨트롤(기준연도~엑셀저장)의 오른쪽 끝을 연차내역 표의 "연간합계" 열 오른쪽 끝에
     // 맞춘다. 표는 auto layout이라(연차사용내역 병합에 따라) 폭이 매번 달라지므로 렌더 후
     // 매번 다시 측정해야 한다.
@@ -1782,11 +1861,14 @@
     // 탭이 display:none인 동안에는 크기가 전부 0으로 나온다 — 그래서 탭을 열 때(보이게 된
     // 직후) 반드시 다시 계산해줘야 처음 열었을 때 라벨이 찌그러져 보이지 않는다.
     let pointsRecompute = () => {};
+    let activeTabId = "leave";
     function showTab(id) {
+      activeTabId = id;
       tabs.forEach((t) => t.classList.toggle("active", t.dataset.tab === id));
       Object.keys(panels).forEach((k) => { panels[k].style.display = k === id ? "" : "none"; });
       alignHeaderControls();
       if (id === "points") requestAnimationFrame(() => pointsRecompute());
+      backupPanel.style.display = "none"; // 탭을 바꾸면 열려있던 백업 패널은 닫는다(다른 탭 데이터 패널이라 혼동 방지)
     }
     tabs.forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
 
@@ -1854,6 +1936,61 @@
       }
     });
 
+    // ── 백업 이력(2026-08-31 복지포인트 소실 사고 이후 추가) ──
+    // 저장할 때마다 pushBackup()이 "덮어쓰이기 직전 값"을 쌓아두므로, 여기서 그 이력을 보여주고
+    // 원하는 시점으로 되돌릴 수 있게 한다. 지금 보고 있는 탭(연차내역/복지포인트)의 백업만 보여준다.
+    function formatBackupTime(t) {
+      const d = new Date(t);
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    }
+    function currentBackupTarget() {
+      return activeTabId === "points"
+        ? { key: pointsStorageKey(currentYear), label: "복지포인트 내역", apply: (arr) => { data.points = arr; data.points.forEach(recalcPoints); }, save: savePoints }
+        : { key: leaveStorageKey(currentYear), label: "연차내역", apply: (arr) => { data.leave = arr; data.leave.forEach(recalcLeave); }, save: saveLeave };
+    }
+    function renderBackupPanel() {
+      const target = currentBackupTarget();
+      const list = listBackups(target.key).slice().reverse(); // 최신이 위로
+      if (!list.length) {
+        backupPanel.innerHTML = `<p class="desc" style="margin:0;">"${target.label}"에 대한 백업 이력이 아직 없습니다(저장이 한 번 더 일어나야 이전 상태가 쌓입니다).</p>`;
+        return;
+      }
+      const rows = list.map((b, i) => {
+        let count = "?";
+        try { const arr = JSON.parse(b.data); count = Array.isArray(arr) ? arr.length + "명" : "?"; } catch {}
+        return `<tr>
+          <td style="padding:4px 10px;">${formatBackupTime(b.t)}</td>
+          <td style="padding:4px 10px;">${count}</td>
+          <td style="padding:4px 10px;"><button class="btn wf-backup-restore-btn" data-idx="${list.length - 1 - i}" style="margin:0; padding:4px 10px; font-size:12px;">이 시점으로 복원</button></td>
+        </tr>`;
+      }).join("");
+      backupPanel.innerHTML = `
+        <p class="desc" style="margin:0 0 8px;">"${target.label}" 백업 이력 (최대 ${BACKUP_MAX}개, 저장할 때마다 자동으로 쌓입니다) — 최신 순</p>
+        <table class="wf-table"><thead><tr><th>저장 시각</th><th>인원 수</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+      `;
+      backupPanel.querySelectorAll(".wf-backup-restore-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.dataset.idx);
+          const entry = listBackups(target.key)[idx];
+          if (!entry) return;
+          if (!confirm(`${formatBackupTime(entry.t)} 시점의 "${target.label}"로 되돌릴까요? 지금 화면의 내용은 이 작업 전에 먼저 백업으로 남겨둡니다.`)) return;
+          let arr;
+          try { arr = JSON.parse(entry.data); } catch { alert("이 백업 데이터를 읽을 수 없습니다."); return; }
+          target.apply(arr);
+          target.save();
+          renderAll();
+          renderBackupPanel();
+          setStatus(`${target.label}를 ${formatBackupTime(entry.t)} 시점으로 복원했습니다.`);
+        });
+      });
+    }
+    root.querySelector("#wf-backup-btn").addEventListener("click", () => {
+      const willShow = backupPanel.style.display === "none";
+      backupPanel.style.display = willShow ? "" : "none";
+      if (willShow) renderBackupPanel();
+    });
+
     // ── 하이웍스 일정(연차휴가) 동기화 ──
     const HIWORKS_SYNC_SERVER = "http://localhost:8787";
     const HIWORKS_BUSY_STATES = ["connecting", "fetching", "computing"];
@@ -1903,6 +2040,13 @@
           `<p style="color:var(--text-dim);">앱에는 있는데 하이웍스 일정엔 없는 날짜(참고용, 자동 삭제하지 않음): ${result.appOnlyByName
             .map((a) => `${a.name}(${a.dates.join(", ")})`)
             .join(" / ")}</p>`
+        );
+      }
+      if (result.resignedSkipped && result.resignedSkipped.length) {
+        parts.push(
+          `<p style="color:var(--text-dim);">퇴사자라 동기화 건너뜀: ${result.resignedSkipped
+            .map((r) => `${r.name}(${r.dates.length}건)`)
+            .join(", ")}</p>`
         );
       }
       hiworksResult.innerHTML = parts.join("");
