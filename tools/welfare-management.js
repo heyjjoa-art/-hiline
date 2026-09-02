@@ -1834,6 +1834,16 @@
   function init(root) {
     loadFromStorage();
 
+    // file://로 index.html을 직접 연 경우, http://localhost:8787과는 완전히 다른(별도)
+    // localStorage를 쓰기 때문에 실제 데이터가 하나도 안 보인다. 이걸 "데이터가 사라졌다"로
+    // 착각하고 다시 입력하거나 복구를 시도하는 사고를 막기 위해 경고를 띄운다.
+    if (typeof location !== "undefined" && location.protocol === "file:") {
+      const warn = document.createElement("div");
+      warn.style.cssText = "margin:0 0 12px; padding:10px 14px; background:#fffbeb; border:1px solid #fde68a; border-radius:6px; color:#92400e; font-size:13px;";
+      warn.innerHTML = "⚠ 지금 이 화면은 파일을 직접 열어(<code>file://</code>) 보고 있습니다. 이 방식은 실제 저장된 연차/복지포인트 데이터와 <b>완전히 다른 별도의 저장 공간</b>을 써서 여기서는 항상 비어있게 보입니다 — 데이터가 사라진 게 아닙니다. 다시 입력하지 말고 <code>start-server-now.bat</code>으로 연 <code>http://localhost:8787</code> 화면에서 확인해주세요.";
+      root.insertBefore(warn, root.firstChild);
+    }
+
     const tabs = root.querySelectorAll(".wf-tab");
     const panels = {
       leave: root.querySelector("#wf-panel-leave"),
