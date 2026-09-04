@@ -18,7 +18,7 @@ const VBS_PATH = path.join(STARTUP_DIR, 'hiline-helper-server.vbs');
 const vbsContent = `' 하이라인닷넷 통합 도우미 서버 자동 실행 (지로 자동기안 / 메일 / HIMS 동기화 공용)
 ' install-startup.js가 생성한 파일. 삭제하려면 이 파일을 지우거나 "node install-startup.js --uninstall"을 실행하세요.
 Set shell = CreateObject("WScript.Shell")
-shell.CurrentDirectory = "${PROJECT_DIR.replace(/\\/g, '\\\\')}"
+shell.CurrentDirectory = "${PROJECT_DIR}"
 shell.Run "cmd /c node server.js > server-log.txt 2>&1", 0, False
 `;
 
