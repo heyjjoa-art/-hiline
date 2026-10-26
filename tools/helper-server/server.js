@@ -218,8 +218,16 @@ async function runHiworksSync(records, year, leaveSlotCount) {
     const browser = await chromium.connectOverCDP(`http://127.0.0.1:${HIWORKS_CDP_PORT}`);
     const contexts = browser.contexts();
     const pages = contexts[0] ? contexts[0].pages() : [];
-    const page = pages[pages.length - 1];
-    if (!page) throw new Error('전용 Chrome 창을 찾을 수 없습니다. launch-chrome-hiworks.bat을 다시 실행해주세요.');
+    // 마지막 탭이 "오피스 홈" 등 다른 화면일 수 있어서(달력 제목을 못 찾던 원인) 일정 탭을 URL로 찾는다.
+    let page = pages.find((p) => /scheduler\.office\.hiworks\.com/i.test(p.url()));
+    if (!page) {
+      page = pages[pages.length - 1];
+      if (!page) throw new Error('전용 Chrome 창을 찾을 수 없습니다. launch-chrome-hiworks.bat을 다시 실행해주세요.');
+      pushHiworksLog('하이웍스 일정 탭이 없어 현재 탭을 일정 화면으로 이동합니다.');
+      await page.goto('https://scheduler.office.hiworks.com/calendar/checked', { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('[class*="CalendarHeader"]', { timeout: 15000 }).catch(() => {});
+    }
+    await page.bringToFront().catch(() => {});
 
     hiworksJob.state = 'fetching';
     const byNameDates = await fetchYearLeaveEvents(page, year, pushHiworksLog);
@@ -263,6 +271,61 @@ function readJsonBody(req) {
       }
     });
   });
+}
+
+// ───────────────────────── 화면 데이터 저장소 (연차/복지포인트) ─────────────────────────
+// 브라우저 localStorage는 주소(file:// / localhost / 127.0.0.1 ...)마다 따로라 "데이터가 사라진 것처럼"
+// 보이는 사고가 반복됐다. 그래서 화면 데이터의 원본을 이 서버의 파일(<프로젝트>/data/store/)로 둔다.
+// localStorage는 화면이 쓰는 캐시일 뿐이고, 저장할 때마다 여기로도 보낸다.
+// ⚠ 직원 개인정보라 data/ 폴더는 .gitignore에 있다(저장소가 공개라 절대 올리면 안 됨).
+const STORE_DIR = path.join(__dirname, '..', '..', 'data', 'store');
+const STORE_BACKUP_DIR = path.join(__dirname, '..', '..', 'data', 'store-backups');
+const STORE_BACKUP_MAX = 100; // 키별로 덮어쓰기 직전 값을 최대 이만큼 보관
+const STORE_KEY_RE = /^hiline_welfare_[A-Za-z0-9_.\-]{1,120}$/;
+
+function storeFile(key) { return path.join(STORE_DIR, key + '.json'); }
+
+function readRawBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(new Error('too large')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function storeReadAll() {
+  const out = {};
+  if (!fs.existsSync(STORE_DIR)) return out;
+  fs.readdirSync(STORE_DIR).forEach((f) => {
+    if (!f.endsWith('.json')) return;
+    const key = f.slice(0, -5);
+    if (STORE_KEY_RE.test(key)) out[key] = fs.readFileSync(path.join(STORE_DIR, f), 'utf8');
+  });
+  return out;
+}
+
+function storeWrite(key, value) {
+  fs.mkdirSync(STORE_DIR, { recursive: true });
+  const file = storeFile(key);
+  if (fs.existsSync(file)) {
+    const prev = fs.readFileSync(file, 'utf8');
+    if (prev === value) return false;
+    fs.mkdirSync(STORE_BACKUP_DIR, { recursive: true });
+    fs.writeFileSync(path.join(STORE_BACKUP_DIR, `${key}.${Date.now()}.json`), prev, 'utf8');
+    const olds = fs.readdirSync(STORE_BACKUP_DIR).filter((f) => f.startsWith(key + '.')).sort();
+    while (olds.length > STORE_BACKUP_MAX) fs.unlinkSync(path.join(STORE_BACKUP_DIR, olds.shift()));
+  }
+  // 쓰는 도중 꺼져도 원본이 깨지지 않게 임시 파일에 쓴 뒤 교체한다.
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, value, 'utf8');
+  fs.renameSync(tmp, file);
+  return true;
 }
 
 // ───────────────────────── 정적 파일 서빙 ─────────────────────────
@@ -339,7 +402,7 @@ function serveStatic(pathname, res) {
 
 const server = http.createServer((req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
   if (req.method === 'OPTIONS') {
@@ -431,6 +494,24 @@ const server = http.createServer((req, res) => {
       runHiworksSync(records, year, leaveSlotCount); // fire-and-forget
       sendJson(res, 202, { ok: true });
     });
+    return;
+  }
+
+  // ── 화면 데이터 저장소 ──
+  if (req.method === 'GET' && pathname === '/__hiline/store') {
+    try { sendJson(res, 200, { ok: true, items: storeReadAll() }); }
+    catch (e) { sendJson(res, 500, { ok: false, error: e.message }); }
+    return;
+  }
+  if (req.method === 'PUT' && pathname.startsWith('/__hiline/store/')) {
+    const key = decodeURIComponent(pathname.slice('/__hiline/store/'.length));
+    if (!STORE_KEY_RE.test(key)) { sendJson(res, 400, { ok: false, error: '허용되지 않는 키' }); return; }
+    readRawBody(req, 20 * 1024 * 1024).then((value) => {
+      if (!value) { sendJson(res, 400, { ok: false, error: '빈 값은 저장하지 않습니다.' }); return; }
+      try { JSON.parse(value); } catch { sendJson(res, 400, { ok: false, error: 'JSON 형식이 아닙니다.' }); return; }
+      try { sendJson(res, 200, { ok: true, changed: storeWrite(key, value) }); }
+      catch (e) { console.error('[store]', e); sendJson(res, 500, { ok: false, error: e.message }); }
+    }).catch((e) => sendJson(res, 413, { ok: false, error: e.message }));
     return;
   }
 

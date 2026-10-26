@@ -1,6 +1,70 @@
 # 작업 현황 (Handoff)
 
-마지막 업데이트: 2026-09-02
+마지막 업데이트: 2026-10-26
+
+## 완료 (2026-10-26 — 하이웍스 동기화 "달력 제목을 찾을 수 없음" 오류 수정)
+- **원인**: `runHiworksSync`(`tools/helper-server/server.js`)가 전용 Chrome(포트 9224)의 *마지막 탭*을
+  일정 화면으로 가정했는데, 그 Chrome에 `오피스 홈`(home.office.hiworks.com) 탭이 일정 탭 뒤에 열려 있어서
+  일정이 아닌 화면에서 `CalendarHeader`를 찾다 실패함. (`hiworks-scrape.js`의 선택자 자체는 정상.)
+- **수정**: URL이 `scheduler.office.hiworks.com`인 탭을 먼저 찾아 쓰고, 없으면 현재 탭을 일정 화면으로
+  `goto` 후 `CalendarHeader` 대기. 선택 후 `bringToFront`.
+- **검증**: 실제 열린 전용 Chrome에서 일정 탭으로 `fetchYearLeaveEvents(2026)` 실행 → 13명 읽힘,
+  `node --check` 통과. 화면의 동기화 버튼으로 끝까지 돌려보진 않음.
+- **적용하려면 도우미 서버 재시작 필요**(`start-server-now.bat`).
+
+## 완료 (2026-10-07 — 연차/복지포인트 저장을 서버 파일 방식으로 변경: 주소가 달라도 데이터가 안 사라짐)
+- 사용자 보고: "복지포인트 내역이 다시 0이 되었어" + "일정 동기화한다고 복지포인트가 사라지면 안 됨".
+- **조사**: `http://localhost:8787`의 localStorage에는 8/31 복구값(6명 16건, 8/28 지급분까지)이 그대로
+  있었음 — 실제 소실 아님. 하이웍스 동기화 코드(`applyHiworksUpdates`)는 `data.leave`만 바꾸고
+  복지포인트는 안 건드림(이번엔 동기화를 직접 실행해보진 않음). 8/31 이후 이 origin엔 저장 기록이
+  없어서 9월 이후 입력분은 어디에도 없음(있었다면 다른 주소에 저장됐을 가능성 — 사용자 확인 필요).
+  근본 원인은 **브라우저 저장소가 주소(origin)마다 따로**라는 구조 → 구조 자체를 바꿈.
+- **서버(`tools/helper-server/server.js`)**: `GET /__hiline/store`(전체 조회), `PUT /__hiline/store/<키>`.
+  키는 `hiline_welfare_*`만 허용, JSON 아닌 값/빈 값 거부. 파일은 `data/store/<키>.json`(임시파일→교체로
+  쓰기 중 꺼져도 안 깨짐), **덮어쓰기 직전 값은 `data/store-backups/<키>.<타임스탬프>.json`에 키별 최대
+  100개 보관**. PUT을 CORS 허용에 추가. **`data/`는 `.gitignore`에 추가(직원 개인정보, 저장소가 공개)**.
+- **화면(`tools/welfare-management.js`)**: 모듈 안 `localStorage`를 서버 미러링 래퍼로 가림(호출부 수정
+  없이 모든 저장 경로 커버). 쓰기=브라우저+서버 PUT(키별 순서 보장, 실패 시 `hiline_welfare__dirty`에
+  표시), 시작(hydrate)=서버에 없는 키는 업로드(최초 이관)/서버와 다르면 서버 값을 따름(덮이는 브라우저
+  값은 `<키>__replaced_by_server`에 남김)/dirty 키는 브라우저 값이 서버로. `init`은 hydrate가 끝난 뒤에
+  화면을 그림(빈 캐시로 빈 레코드를 만들어 저장하는 사고 방지). 화면 상단에 저장 상태 표시(정상=작은
+  글씨, 서버 못 쓰면 노란 경고). 기존 file:// 경고 배너는 이 상태 표시로 대체됨.
+- **검증**: `node --check` 통과. 서버를 재시작(옛 PID 22696 종료 → `node server.js` 숨김 실행)하고
+  `localhost:8787`을 열어 기존 4개 키(연차/복지포인트 + 각 백업)가 `data/store/`로 이관됨 확인.
+  **`127.0.0.1:8787`(저장소가 비어있는 다른 origin)로 열어도 복지포인트 16건/합계 지급 7,500,000원이
+  그대로 보임**, 상태 표시 정상. 한계: 화면에서 직접 값을 수정해 서버 파일에 반영되는지, 서버를 끈
+  상태의 경고 배너, `file://` 동작은 직접 확인 못함(이관 때 쓴 PUT 경로와 같은 함수).
+- **주의**: 재시작한 서버는 `--open` 없이 숨김 창으로 떠 있음. 재부팅하면 시작프로그램/`start-server-now.bat`
+  으로 다시 켜야 함. 서버가 꺼진 채 입력하면 브라우저에만 저장되고, 다음에 서버를 켜고 화면을 열면 자동으로
+  서버 파일에 올라감.
+- **남은 일**: 다른 화면(대리점 수수료/필요서류 등)은 이번 범위 아님 — 복지 데이터만 서버 파일로 옮김.
+
+## 진행 중 (2026-09-04 — 작업 PC 반복 하드프리즈 원인 조사, 바이오스 SVM 설정 확인 대기)
+- 사용자 보고: "pc 멈춤관련해서 원인 확인되었어?" → 실제로는 "부팅/시작프로그램 실행 시 PC 자체가 멈춤".
+- 이 프로젝트(hiline) 코드 문제는 아님 — 같은 작업 PC의 Windows/하드웨어 레벨 이슈로 확인됨.
+- **이벤트 뷰어(System 로그, Kernel-Power ID 41) 조사 결과**: 평소엔 몇 달에 한 번이던 "비정상
+  종료 후 재부팅"이 9/2부터 몰리기 시작해 9/4 오전 10:07~11:16 사이 70분 동안 **7번** 발생(강제
+  재부팅 필요한 완전 먹통, BSOD 덤프는 없음 — 소프트웨어 크래시라기보다 하드 프리즈에 가까움).
+- **매 부팅마다 반복되는 유일한 일관된 신호**: `Microsoft-Windows-Hyper-V-Hypervisor` ID 42
+  "Hypervisor launch failed; SVM not present or not enabled in BIOS", `Microsoft-Windows-Kernel-Boot`
+  ID 124 "VBS(가상화 기반 보안) 정책 확인 실패" — 바이오스에서 AMD SVM(가상화)이 꺼져있어서
+  Windows가 매번 켜려다 실패하는 것으로 보임. TPM 보안부팅 키 업데이트 경고, ESET/Google 업데이트
+  서비스 시작 실패도 부차적으로 같이 찍힘. Windows 업데이트 설치 중 재부팅 루프는 아님(오늘
+  새로 설치된 업데이트 없음 확인).
+  - 보드: Gigabyte A320M-S2H, BIOS F53, AMD Ryzen 5 3500.
+  - hiline 시작프로그램 vbs(`hiline-helper-server.vbs`)는 이 조사 시점에 이 PC 시작프로그램
+    폴더에 **설치조차 안 돼 있었음** — 같은 날 고친 vbs 백슬래시 이스케이프 버그(커밋 d0bcd73)와는
+    무관해 보임(그 버그는 실패해도 즉시 에러로 끝나지 PC 전체가 멈출 이유가 없음).
+- **정확한 근본 원인은 특정 못함**(덤프 없음). SVM 미설정이 유일한 일관된 단서라 우선 그것부터
+  의심하기로 하고, 바이오스에서 SVM Mode를 켜는 방법을 안내함(M.I.T. → Advanced Frequency
+  Settings → Advanced CPU Core Settings → SVM Mode, 안 보이면 Settings → Miscellaneous).
+  Del 키가 안 먹을 때 대안(Windows 설정 → 복구 → 고급 시작 → UEFI 펌웨어 설정으로 직접 진입,
+  USB 2.0 포트/유선 키보드, Fast Startup 끄고 재시작으로 켜기)도 안내함.
+- **다음 확인 필요**: 사용자가 SVM 켜고 재부팅 예정. 재부팅 후에도 하드프리즈가 재발하면 SVM은
+  원인이 아니었다는 뜻이므로 CPU 온도/램 안정성(memtest86)/PSU 쪽을 다음으로 봐야 함.
+  - 확인 명령: `Get-WinEvent -FilterHashtable @{LogName="System";ProviderName="Microsoft-Windows-Hyper-V-Hypervisor";Id=42} -MaxEvents 1` — SVM이 정상적으로 켜졌다면 이 오류가 더 이상 새로 안 찍혀야 함.
+  - 반복 하드프리즈는 저장 안 된 작업 유실 위험이 있으므로(과거 복지포인트 소실 사고 사례),
+    해결 전까지는 연차/복지포인트 등 화면에서 입력 후 자주 저장하도록 사용자에게 안내함.
 
 ## 완료 (2026-09-02 — 복지포인트 "또 사라짐" 재확인 → 실제 소실 아님, file:// 접속 경고 추가)
 - 사용자 보고: "복지포인트가 또 사라졌어. 복구해줘".
