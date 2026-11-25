@@ -53,7 +53,7 @@ node server.js
 
 | 메뉴 | 경로 | 설명 |
 |---|---|---|
-| 지로청구서 자동기안 | `GET /giro/status`, `POST /giro/run` | biz.giro.or.kr 기안 자동화 (전용 Chrome, 포트 9222) |
+| 지로청구서 자동기안 | `GET /giro/status`, `POST /giro/run`, `POST /giro/dismiss`, `GET /giro/rows`, `POST /giro/rows/update`·`/add`·`/delete`, `PUT /giro/excel` (지로납부번호.xlsx 조회/행 수정·추가·삭제/교체, 덮어쓰기 전 `data/giro-backups/`에 백업) | biz.giro.or.kr 기안 자동화 (전용 Chrome, 포트 9222) |
 | 메일 | `GET /mail/messages?limit=N` | 메일플러그 IMAP 수신함 조회 |
 | 대리점 수수료 정산(HIMS 동기화) | `GET /hims/status`, `POST /hims/sync` | hims.hilineisp.net 요금납부정보 대조 (전용 Chrome, 포트 9223) |
 | 연차/복지제도의 하이웍스 일정 동기화 | `GET /hiworks/status`, `POST /hiworks/sync` | scheduler.office.hiworks.com "[연차휴가] 이름" 일정 연동 (전용 Chrome, 포트 9224) |

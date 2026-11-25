@@ -5,7 +5,9 @@
  * 시작프로그램 등록도 install-startup.js 하나로 통합.
  *
  * index.html의 메뉴들이 각각 이 서버를 호출한다:
- *   - "지로청구서 자동기안": GET /giro/status, POST /giro/run
+ *   - "지로청구서 자동기안": GET /giro/status, POST /giro/run,
+ *     POST /giro/dismiss, GET /giro/rows, POST /giro/rows/update|add|delete, PUT /giro/excel
+ *     (지로납부번호.xlsx 조회/행 수정·추가·삭제/교체)
  *   - "메일": GET /mail/messages
  *   - "대리점 수수료 정산"의 HIMS 동기화: GET /hims/status, POST /hims/sync
  *   - "연차/복지제도"의 하이웍스 일정 동기화: GET /hiworks/status, POST /hiworks/sync
@@ -25,6 +27,7 @@ const fs = require('fs');
 const { chromium } = require('playwright');
 
 const { runForDate } = require('./lib/giro-draft-runner');
+const { parseAllGiroRows, validateGiroExcelBuffer, updateGiroRow, addGiroRow, deleteGiroRow } = require('./lib/giro-parse-excel');
 const { launchChrome: launchGiroChrome, isChromeRunning: isGiroChromeRunning } = require('./lib/giro-launch-chrome');
 const { fetchInbox } = require('./lib/mail');
 const { fetchFeeRows } = require('./lib/hims-scrape');
@@ -120,6 +123,45 @@ async function startGiroJob(targetDate, onlyRows) {
     giroJob.finishedAt = Date.now();
     pushGiroLog(`오류: ${e.message}`);
   }
+}
+
+// ── 지로납부번호.xlsx (자동기안이 실제로 읽는 원본 파일) ──
+// 예전엔 화면의 "다시 업로드"가 브라우저 localStorage에만 저장돼서, 자동기안은 여전히 옛 엑셀을
+// 읽는 문제가 있었다. 이제 화면의 업로드/행 수정은 전부 이 서버 파일에 반영한다.
+// 덮어쓰기 전 파일은 <프로젝트>/data/giro-backups/에 보관(개인정보·계좌 관련이라 data/는 .gitignore).
+const GIRO_BACKUP_DIR = path.join(__dirname, '..', '..', 'data', 'giro-backups');
+const GIRO_BACKUP_MAX = 50;
+
+function giroExcelPath() {
+  const configPath = path.join(__dirname, 'giro-config.json');
+  if (!fs.existsSync(configPath)) {
+    throw new Error('giro-config.json이 없습니다. giro-config.example.json을 복사해서 만들어주세요.');
+  }
+  const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  return path.resolve(__dirname, config.excelPath);
+}
+
+function backupGiroExcel(file) {
+  if (!fs.existsSync(file)) return;
+  fs.mkdirSync(GIRO_BACKUP_DIR, { recursive: true });
+  const base = path.basename(file, '.xlsx');
+  fs.copyFileSync(file, path.join(GIRO_BACKUP_DIR, `${base}.${Date.now()}.xlsx`));
+  const olds = fs.readdirSync(GIRO_BACKUP_DIR).filter((f) => f.startsWith(base + '.')).sort();
+  while (olds.length > GIRO_BACKUP_MAX) fs.unlinkSync(path.join(GIRO_BACKUP_DIR, olds.shift()));
+}
+
+function giroFileError(e) {
+  if (e && (e.code === 'EBUSY' || e.code === 'EPERM')) {
+    return '엑셀 파일이 다른 프로그램(Excel 등)에서 열려 있어 저장할 수 없습니다. 파일을 닫고 다시 시도해주세요.';
+  }
+  return e.message;
+}
+
+async function giroRowsResponse() {
+  const file = giroExcelPath();
+  if (!fs.existsSync(file)) throw new Error(`엑셀 파일이 없습니다: ${file}`);
+  const rows = await parseAllGiroRows(file);
+  return { ok: true, fileName: path.basename(file), modifiedAt: fs.statSync(file).mtime.toISOString(), rows };
 }
 
 // ───────────────────────── HIMS 동기화 ─────────────────────────
@@ -431,9 +473,129 @@ const server = http.createServer((req, res) => {
         sendJson(res, 400, { error: 'date가 필요합니다.' });
         return;
       }
+      if (onlyRows && giroJob.rowsShifted) {
+        sendJson(res, 409, { error: '그 사이 화면에서 항목을 추가/삭제해서 엑셀 행 위치가 바뀌었습니다. "기안문서 관리"에서 등록 여부를 확인한 뒤 필요하면 "자동 기안 시작"으로 다시 실행해주세요.' });
+        return;
+      }
       startGiroJob(targetDate, onlyRows); // fire-and-forget
       sendJson(res, 202, { ok: true });
     });
+    return;
+  }
+  if (req.method === 'GET' && pathname === '/giro/rows') {
+    giroRowsResponse()
+      .then((body) => sendJson(res, 200, body))
+      .catch((e) => sendJson(res, 500, { ok: false, error: e.message }));
+    return;
+  }
+  // 한 행의 금액/지로번호/전자납부번호 수정 → 엑셀 파일에 바로 저장
+  if (req.method === 'POST' && pathname === '/giro/rows/update') {
+    if (isBusy(giroJob)) {
+      sendJson(res, 409, { ok: false, error: '자동 기안이 진행 중이라 지금은 수정할 수 없습니다. 끝난 뒤 다시 시도해주세요.' });
+      return;
+    }
+    readJsonBody(req).then(async (body) => {
+      const rowNumber = Number(body.row);
+      if (!Number.isInteger(rowNumber) || rowNumber < 2) {
+        sendJson(res, 400, { ok: false, error: '수정할 행 번호가 올바르지 않습니다.' });
+        return;
+      }
+      try {
+        const file = giroExcelPath();
+        backupGiroExcel(file);
+        await updateGiroRow(file, rowNumber, { vendor: body.vendor, giroNo: body.giroNo, epayNo: body.epayNo, amount: body.amount }, body.expect);
+        console.log('[giro]', `엑셀 ${rowNumber}행 수정됨`);
+        sendJson(res, 200, await giroRowsResponse());
+      } catch (e) {
+        console.error('[giro] 행 수정 실패', e.message);
+        sendJson(res, e.status || 500, { ok: false, error: giroFileError(e) });
+      }
+    });
+    return;
+  }
+  // 항목 추가 / 삭제 — 아래 행들의 번호가 밀리므로, 지난 작업의 "미등록 건만 다시 등록"(행 번호 기반)은 막는다
+  if (req.method === 'POST' && (pathname === '/giro/rows/add' || pathname === '/giro/rows/delete')) {
+    if (isBusy(giroJob)) {
+      sendJson(res, 409, { ok: false, error: '자동 기안이 진행 중이라 지금은 추가/삭제할 수 없습니다. 끝난 뒤 다시 시도해주세요.' });
+      return;
+    }
+    const isAdd = pathname === '/giro/rows/add';
+    readJsonBody(req).then(async (body) => {
+      try {
+        const rowNumber = Number(body.row);
+        if (!isAdd && (!Number.isInteger(rowNumber) || rowNumber < 2)) {
+          throw Object.assign(new Error('삭제할 행 번호가 올바르지 않습니다.'), { status: 400 });
+        }
+        const file = giroExcelPath();
+        backupGiroExcel(file);
+        let addedRow = null;
+        if (isAdd) {
+          addedRow = await addGiroRow(file, body);
+          console.log('[giro]', `엑셀 ${addedRow}행에 항목 추가됨`);
+        } else {
+          await deleteGiroRow(file, rowNumber, body.expect);
+          console.log('[giro]', `엑셀 ${rowNumber}행 삭제됨`);
+        }
+        if (giroJob.summary) giroJob.rowsShifted = true;
+        sendJson(res, 200, { ...(await giroRowsResponse()), addedRow });
+      } catch (e) {
+        console.error(`[giro] 항목 ${isAdd ? '추가' : '삭제'} 실패`, e.message);
+        sendJson(res, e.status || (/입력|올바르지/.test(e.message) ? 400 : 500), { ok: false, error: giroFileError(e) });
+      }
+    });
+    return;
+  }
+  // 엑셀 파일 통째로 교체 (화면의 "다시 업로드")
+  if (req.method === 'PUT' && pathname === '/giro/excel') {
+    if (isBusy(giroJob)) {
+      sendJson(res, 409, { ok: false, error: '자동 기안이 진행 중이라 지금은 업로드할 수 없습니다. 끝난 뒤 다시 시도해주세요.' });
+      return;
+    }
+    const chunks = [];
+    let size = 0;
+    let tooLarge = false;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > 10 * 1024 * 1024) { tooLarge = true; return; }
+      chunks.push(c);
+    });
+    req.on('end', async () => {
+      if (tooLarge) { sendJson(res, 413, { ok: false, error: '파일이 너무 큽니다(10MB 초과).' }); return; }
+      const buf = Buffer.concat(chunks);
+      try {
+        await validateGiroExcelBuffer(buf);
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: '지로납부번호 엑셀로 읽을 수 없습니다: ' + e.message });
+        return;
+      }
+      try {
+        const file = giroExcelPath();
+        backupGiroExcel(file);
+        const tmp = file + '.uploading';
+        fs.writeFileSync(tmp, buf);
+        fs.renameSync(tmp, file);
+        console.log('[giro]', '지로납부번호 엑셀 교체됨');
+        sendJson(res, 200, await giroRowsResponse());
+      } catch (e) {
+        console.error('[giro] 엑셀 교체 실패', e);
+        sendJson(res, 500, { ok: false, error: giroFileError(e) });
+      }
+    });
+    return;
+  }
+
+  // 미등록 건을 재등록하지 않고 이번 작업을 마무리한다 (서버 상태에 표시만 남김 — 지로 사이트는 건드리지 않음)
+  if (req.method === 'POST' && pathname === '/giro/dismiss') {
+    if (isBusy(giroJob)) {
+      sendJson(res, 409, { error: '진행 중인 작업이 있어 종료할 수 없습니다.' });
+      return;
+    }
+    if (giroJob.state === 'done' && giroJob.summary && !giroJob.summary.dismissed) {
+      giroJob.summary.dismissed = true;
+      const n = (giroJob.summary.unregistered || []).length;
+      pushGiroLog(`미등록 ${n}건은 등록하지 않고 작업을 종료했습니다.`);
+    }
+    sendJson(res, 200, giroJob);
     return;
   }
 

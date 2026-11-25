@@ -540,6 +540,51 @@
     padding: 16px;
     overflow-x: auto;
   }
+  /* 지로청구서 자동기안 대상 목록 — wf-table(복지제도용 fixed 폭·10px·input 스타일)을 빌려 쓰다가
+     "수정" 입력칸이 옆 칸과 겹쳐서 전용 스타일로 분리함 */
+  .gd-table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-size: 13px;
+    color: #374151;
+  }
+  .gd-table th, .gd-table td {
+    border: 1px solid var(--border);
+    padding: 6px 8px;
+    vertical-align: middle;
+    box-sizing: border-box;
+    overflow-wrap: anywhere;
+  }
+  .gd-table th {
+    background: #f7f8fa;
+    font-weight: 600;
+    text-align: center;
+  }
+  .gd-table td.gd-num { font-family: Consolas, monospace; font-size: 12px; }
+  .gd-table td.gd-amount { text-align: right; white-space: nowrap; }
+  .gd-table td.gd-center { text-align: center; }
+  .gd-table .gd-sub { font-size: 11px; color: var(--text-dim); }
+  .gd-table tr.gd-editing td { background: #eff6ff; }
+  .gd-table .gd-field { display: block; font-size: 11px; color: var(--text-dim); }
+  .gd-table .gd-field + .gd-field { margin-top: 6px; }
+  .gd-table .gd-field input {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    margin-top: 2px;
+    padding: 4px 6px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    font-size: 13px;
+    font-family: Consolas, monospace;
+    color: #111827;
+    background: #fff;
+  }
+  .gd-table .gd-field input:focus { border-color: var(--accent); outline: none; }
+  .gd-table .gd-actions { display: flex; flex-direction: column; gap: 4px; align-items: stretch; }
+  .gd-table .gd-actions .btn { margin: 0; padding: 4px 6px; font-size: 12px; white-space: nowrap; }
+
   .wf-table {
     border-collapse: collapse;
     font-size: 10px;
@@ -1353,7 +1398,12 @@
           <div id="gd-unregistered" style="display:none; margin-top:12px; padding:12px 16px; background:#fef2f2; border:1px solid #fecaca; border-radius:6px;">
             <p style="margin:0 0 8px; font-size:13px; font-weight:600; color:#991b1b;">미등록 건이 있습니다</p>
             <div id="gd-unregistered-list" style="font-size:13px; color:#7f1d1d;"></div>
+            <p id="gd-retry-shifted-note" style="display:none; margin:8px 0 0; font-size:12px; color:#7f1d1d;">
+              위 목록에서 항목을 추가/삭제해서 엑셀 행 위치가 바뀌어 "미등록 건만 다시 등록"은 쓸 수 없습니다.
+              "기안문서 관리"에서 등록 여부를 확인한 뒤 필요하면 "자동 기안 시작"으로 다시 실행해주세요.
+            </p>
             <button id="gd-retry-btn" class="btn" style="margin-top:10px;">미등록 건만 다시 등록</button>
+            <button id="gd-dismiss-btn" class="btn" style="margin-top:10px; margin-left:6px; background:#6b7280;">미등록 건 등록 없이 종료</button>
           </div>
         </div>
 
@@ -1362,7 +1412,8 @@
             엑셀에 수정사항이 있으면 여기서 다시 업로드
           </summary>
           <div id="gd-dropzone" class="dropzone" style="margin-top:12px; padding:20px;">
-            📄 지로납부번호.xlsx 파일을 여기로 드래그하거나 클릭해서 업로드하면 저장된 내용을 갱신합니다
+            📄 지로납부번호.xlsx 파일을 여기로 드래그하거나 클릭해서 업로드하면 자동기안이 쓰는 엑셀 파일을 통째로 교체합니다
+            (번호 몇 개만 바뀐 거라면 위 목록의 "수정"으로 바로 고치는 게 더 간단합니다)
             <input type="file" id="gd-file-input" accept=".xlsx" style="display:none">
           </div>
           <div id="gd-meta" class="status-msg"></div>
