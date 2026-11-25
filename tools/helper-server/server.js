@@ -39,6 +39,18 @@ const { computeHiworksSync } = require('./lib/hiworks-match');
 
 // 기본 8787. 다른 프로그램이 이 포트를 쓰고 있으면 HILINE_PORT로 바꿔 띄울 수 있다.
 const PORT = Number(process.env.HILINE_PORT) || 8787;
+// 서버 코드(server.js + lib/*.js) 내용으로 만든 버전 값. 실행 스크립트가 떠 있는 서버와 비교해서
+// 코드가 바뀌었으면 옛 서버를 교체한다(아래 replaceOutdatedServer).
+const SERVER_CODE_VERSION = (() => {
+  const h = require('crypto').createHash('sha1');
+  try {
+    h.update(fs.readFileSync(__filename));
+    const libDir = path.join(__dirname, 'lib');
+    fs.readdirSync(libDir).filter((f) => f.endsWith('.js')).sort()
+      .forEach((f) => h.update(fs.readFileSync(path.join(libDir, f))));
+  } catch { /* 읽기 실패 시 server.js만으로 */ }
+  return h.digest('hex').slice(0, 12);
+})();
 
 let giroJob = { state: 'idle', log: [] };
 let himsJob = { state: 'idle', log: [] };
@@ -323,7 +335,8 @@ function readJsonBody(req) {
 const STORE_DIR = path.join(__dirname, '..', '..', 'data', 'store');
 const STORE_BACKUP_DIR = path.join(__dirname, '..', '..', 'data', 'store-backups');
 const STORE_BACKUP_MAX = 100; // 키별로 덮어쓰기 직전 값을 최대 이만큼 보관
-const STORE_KEY_RE = /^hiline_welfare_[A-Za-z0-9_.\-]{1,120}$/;
+// 연차/복지제도(hiline_welfare_*) + 상품별 매출액(hiline_product_sales_*)
+const STORE_KEY_RE = /^hiline_(welfare|product_sales)_[A-Za-z0-9_.\-]{1,120}$/;
 
 function storeFile(key) { return path.join(STORE_DIR, key + '.json'); }
 
@@ -681,7 +694,9 @@ const server = http.createServer((req, res) => {
   // 이 서버가 "정적 서빙까지 되는 새 버전"인지 판별하는 용도.
   // 옛 버전이 떠 있으면 이 경로가 404라, 실행 스크립트가 그걸로 구분해서 안내할 수 있다.
   if (req.method === 'GET' && pathname === '/__hiline/health') {
-    sendJson(res, 200, { ok: true, static: true, port: PORT });
+    // version: 실행 스크립트가 "떠 있는 서버가 지금 코드와 같은지" 판단하는 데 쓴다(다르면 교체).
+    // features: 화면이 "이 서버가 내 기능을 아는 버전인지" 확인하는 데 쓴다.
+    sendJson(res, 200, { ok: true, static: true, port: PORT, version: SERVER_CODE_VERSION, features: ['store:product_sales'] });
     return;
   }
 
@@ -721,35 +736,94 @@ function openBrowser(url) {
   }
 }
 
-// 이미 떠 있는 서버가 "정적 서빙이 되는 새 버전"인지 확인한다
-function probeExistingServer() {
+// 떠 있는 서버의 GET 응답(JSON)을 읽는다. 실패하면 null.
+function getLocalJson(p) {
   return new Promise((resolve) => {
-    const req = http.get(
-      { host: '127.0.0.1', port: PORT, path: '/__hiline/health', timeout: 2000 },
-      (res) => {
-        res.resume();
-        resolve(res.statusCode === 200);
-      }
-    );
-    req.on('error', () => resolve(false));
-    req.on('timeout', () => { req.destroy(); resolve(false); });
+    const req = http.get({ host: '127.0.0.1', port: PORT, path: p, timeout: 2000 }, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => {
+        if (res.statusCode !== 200) { resolve(null); return; }
+        try { resolve(JSON.parse(body)); } catch { resolve({}); }
+      });
+    });
+    req.on('error', () => resolve(null));
+    req.on('timeout', () => { req.destroy(); resolve(null); });
   });
 }
 
+// 포트를 쓰고 있는 프로세스가 "우리 server.js를 돌리는 node"일 때만 PID를 돌려준다(Windows 전용).
+function findOurServerPid() {
+  if (process.platform !== 'win32') return null;
+  const { execSync } = require('child_process');
+  try {
+    const out = execSync('netstat -ano -p TCP', { encoding: 'utf8' });
+    const line = out.split(/\r?\n/).find((l) => new RegExp(`127\\.0\\.0\\.1:${PORT}\\s+\\S+\\s+LISTENING`).test(l));
+    const pid = line && Number(line.trim().split(/\s+/).pop());
+    if (!pid || pid === process.pid) return null;
+    const cmd = execSync(
+      `powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine"`,
+      { encoding: 'utf8' }
+    );
+    return /node(\.exe)?"?\s.*server\.js/i.test(cmd) ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+// 코드가 바뀐 뒤에도 옛 서버가 계속 떠 있으면 새 기능(예: 상품별 매출액 저장)이 안 보인다.
+// 실행 스크립트를 다시 누르면, 진행 중인 작업이 없을 때 옛 서버를 끄고 새 코드로 다시 띄운다.
+async function replaceOutdatedServer() {
+  const IDLE = ['idle', 'done', 'error'];
+  for (const p of ['/giro/status', '/hims/status', '/hiworks/status']) {
+    const st = await getLocalJson(p);
+    if (st && st.state && !IDLE.includes(st.state)) {
+      console.error(`기존 도우미 서버가 작업 중이라(${p} → ${st.state}) 교체하지 않았습니다. 작업이 끝난 뒤 다시 실행하세요.`);
+      return false;
+    }
+  }
+  const pid = findOurServerPid();
+  if (!pid) return false;
+  console.log(`예전 코드로 떠 있는 도우미 서버(PID ${pid})를 새 코드로 교체합니다...`);
+  try { process.kill(pid); } catch (e) { console.error('기존 서버를 끄지 못했습니다:', e.message); return false; }
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    if (!(await getLocalJson('/__hiline/health'))) return true;
+  }
+  return false;
+}
+
+let replaceTried = false;
 server.on('error', async (err) => {
   if (err.code !== 'EADDRINUSE') {
     console.error('서버를 시작하지 못했습니다:', err.message);
     process.exit(1);
   }
 
-  // 포트를 이미 누가 쓰고 있다 — 우리 서버(새 버전)면 브라우저만 열고 끝낸다.
-  const isNewVersion = await probeExistingServer();
-  if (isNewVersion) {
+  // 포트를 이미 누가 쓰고 있다 — 지금 코드와 같은 서버면 브라우저만 열고 끝낸다.
+  const health = await getLocalJson('/__hiline/health');
+  if (health && health.version === SERVER_CODE_VERSION) {
     console.log(`도우미 서버가 이미 실행 중입니다 (포트 ${PORT}).`);
     if (OPEN_BROWSER) {
       console.log(`  화면 열기 → ${SITE_URL}`);
       openBrowser(SITE_URL);
     }
+    process.exit(0);
+  }
+
+  // 예전 코드로 떠 있는 우리 서버 → 교체 시도 (한 번만)
+  if (!replaceTried) {
+    replaceTried = true;
+    if (await replaceOutdatedServer()) {
+      server.listen(PORT, '127.0.0.1');
+      return;
+    }
+  }
+
+  if (health) {
+    // 교체는 못 했지만 화면은 서빙되는 버전 — 브라우저는 열어준다(새 기능은 안 보일 수 있음)
+    console.log(`도우미 서버가 이미 실행 중이지만 예전 코드입니다 (포트 ${PORT}). 새 기능을 쓰려면 기존 Node.js를 종료 후 다시 실행하세요.`);
+    if (OPEN_BROWSER) openBrowser(SITE_URL);
     process.exit(0);
   }
 

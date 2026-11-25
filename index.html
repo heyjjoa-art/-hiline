@@ -306,6 +306,29 @@
   /* 탭 바로 아래 카드가 탭과 이어져 보이도록 위쪽 여백을 없앤다 */
   .pdf-pane > .card:first-child { margin-top: 0; border-top-left-radius: 0; }
 
+  /* 상품별 매출액 */
+  .ps-tabs { flex-wrap: wrap; }
+  .ps-tab-empty { color: var(--text-dim); opacity: .6; }
+  .ps-pane { margin-top: 0; border-top-left-radius: 0; }
+  .ps-h { margin: 18px 0 8px; font-size: 14px; }
+  .ps-h:first-child { margin-top: 0; }
+  .ps-scroll { overflow-x: auto; }
+  .ps-table { border-collapse: collapse; font-size: 12px; white-space: nowrap; }
+  .ps-table th, .ps-table td { border: 1px solid var(--border); padding: 4px 8px; }
+  .ps-table thead th { background: var(--accent-bg); font-weight: 600; text-align: center; }
+  .ps-table tbody th { background: var(--panel); font-weight: 600; text-align: left; }
+  .ps-table td { text-align: right; font-variant-numeric: tabular-nums; }
+  .ps-table tr.ps-empty td { color: var(--text-dim); }
+  .ps-table tr.ps-total th, .ps-table tr.ps-total td { background: #fff7e6; font-weight: 700; }
+  .ps-table tr.ps-sub th, .ps-table tr.ps-sub td { background: #f1f5ff; font-weight: 600; }
+  .ps-table td.ps-note { text-align: left; color: var(--text-dim); }
+  .ps-table td.ps-diff { color: #dc2626; font-weight: 700; }
+  .ps-table td.ps-ok { color: #16a34a; font-weight: 700; text-align: center; }
+  .ps-save-state { margin-top: 10px; font-size: 12px; color: var(--text-dim); }
+  .ps-save-state.ps-save-warn { color: #b45309; font-weight: 600; }
+  .ps-year { margin-left: 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
+  .ps-month-wrap { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
+
   .pdf-info {
     margin-top: 16px;
     padding: 8px 12px;
@@ -1032,6 +1055,8 @@
 <script src="tools/required-docs.js"></script>
 <script src="tools/welfare-management.js"></script>
 <script src="tools/agency-commission.js"></script>
+<script src="tools/templates/product-sales-data.js"></script>
+<script src="tools/product-sales.js"></script>
 <script src="tools/giro-draft-preview.js"></script>
 <script src="tools/mail-inbox-preview.js"></script>
 <script>
@@ -1043,6 +1068,7 @@
     { id: "tax-invoice", label: "세금계산서 양식수정" },
     { id: "tax-summary-compare", label: "세금계산서 합계표 비교" },
     { id: "agency-commission", label: "대리점 수수료 정산" },
+    { id: "product-sales", label: "상품별 매출액" },
     { id: "giro-draft", label: "지로청구서 자동기안" },
     { id: "pdf-editor", label: "PDF 편집기" },
     { id: "required-docs", label: "필요서류" },
@@ -1216,6 +1242,39 @@
 
         <div id="pm-status" class="status-msg"></div>
       </div>
+      </div>
+    `,
+
+    "product-sales": () => `
+      <h2>상품별 매출액</h2>
+      <p class="desc">
+        회계사랑에서 조회해 엑셀로 저장한 파일을 올리면 상품별 고객수·매출액을 집계해서 <strong>통합</strong>과
+        <strong>월별</strong>로 나눠 보여주고, 결산보고용 "상품별매출액" 양식(통합 시트 + 월보고서 1~12월) 그대로
+        내려받을 수 있습니다. 집계 결과는 이 PC의 도우미 서버 폴더(<code>data/store/</code>)에 자동 저장되어, 다음에 열면 바로 보이고
+        언제든 다시 내려받을 수 있습니다(올린 엑셀 파일 자체는 저장하지 않음, 외부로 전송되지 않음).
+      </p>
+      <div class="card">
+        <div id="ps-dropzone" class="dropzone">
+          📄 파일을 여기로 드래그하거나 클릭해서 선택하세요 (여러 개 한 번에 가능)
+          <input type="file" id="ps-file" accept=".xls,.xlsx" multiple style="display:none">
+        </div>
+        <button id="ps-download-btn" class="btn" style="display:none;">상품별매출액 엑셀 다운로드</button>
+        <select id="ps-year" class="ps-year" style="display:none;"></select>
+        <div id="ps-save-state" class="ps-save-state"></div>
+        <div id="ps-status" class="status-msg"></div>
+      </div>
+      <div id="ps-result"></div>
+      <div class="card">
+        <h3>사용 방법 <span class="badge">안내</span></h3>
+        <ol style="margin:8px 0 0; padding-left:20px; line-height:1.8; color:var(--text-dim);">
+          <li><strong>지난 달까지의 자료</strong>: 저장된 자료가 있으면 메뉴를 열 때 자동으로 불러옵니다(따로 올릴 필요 없음).
+              저장본을 바꾸고 싶을 때만 "YYYY년 상품별매출액" 파일을 올리면 그 파일 기준으로 다시 저장됩니다.</li>
+          <li><strong>이번 달 자료</strong>: 회계사랑에서 직접 로그인 → 회계원장을 월 단위로 조회 → 엑셀 저장한 파일
+              (용역매출 / 상품매출 / 소프트웨어매출)을 올립니다. 그 달 숫자만 새로 채워집니다.</li>
+          <li><strong>기간별손익계산서</strong>(선택): 같이 올리면 월별 합계를 대조하고, 잡이익 금액을 채웁니다.</li>
+          <li>고객수는 회계원장의 전표 건수, 매출액은 대변 − 차변 합계입니다. 잡이익·상품매출은 원본 양식처럼
+              용역매출과 따로 집계하고, 잡이익은 총매출액에 넣지 않습니다.</li>
+        </ol>
       </div>
     `,
 
@@ -1429,6 +1488,7 @@
     "tax-summary-compare": (root) => window.HilineTaxSummaryCompareTool.init(root),
     welfare: (root) => window.HilineWelfareTool.init(root),
     "agency-commission": (root) => window.HilineAgencyCommissionTool.init(root),
+    "product-sales": (root) => window.HilineProductSalesTool.init(root),
     "giro-draft": (root) => window.HilineGiroDraftTool.init(root),
     // PDF 편집기는 "나누기"와 "합치기"를 탭으로 한 화면에 담는다.
     // 두 기능은 각각 다른 도구 파일이고 엘리먼트 id도 겹치지 않아 같은 root에 나란히 초기화한다.
@@ -1469,7 +1529,7 @@
   });
 
   // 표가 넓은 섹션은 main의 900px 폭 제한을 풀어 화면을 최대한 활용한다
-  const wideSections = ["welfare", "agency-commission", "tax-summary-compare"];
+  const wideSections = ["welfare", "agency-commission", "tax-summary-compare", "product-sales"];
 
   function render(id) {
     contentEl.innerHTML = sections[id] ? sections[id]() : sections.home();

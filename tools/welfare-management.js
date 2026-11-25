@@ -2,11 +2,101 @@
  * 복지제도 관리
  * "2026 복지제도 지원현황-하이라인닷넷.xls" (연차내역 / 복지포인트 내역 / 개인별지원사항 3개 시트)를
  * 브라우저 안에서 관리(추가/수정/삭제)하고, 필요할 때 같은 컬럼 구성의 xlsx로 다운로드한다.
- * 데이터는 서버로 전송되지 않고 이 브라우저의 localStorage에만 저장된다.
+ * 데이터의 원본은 로컬 도우미 서버의 파일(<프로젝트>/data/store/)이다. 브라우저 localStorage는
+ * 화면이 쓰는 캐시이고, 저장할 때마다 서버 파일로도 보낸다(아래 localStorage 래퍼 참고).
+ * 서버가 안 떠 있으면 예전처럼 이 브라우저의 localStorage에만 저장되고 화면에 경고가 뜬다.
  * .xls 원본을 읽어야 해서 SheetJS(vendor/xlsx.full.min.js)를 사용하고,
  * 다운로드 시 서식 저장을 위해 ExcelJS(vendor/exceljs.min.js)를 사용한다.
  */
 (function () {
+  // ── 서버 파일 미러링 localStorage 래퍼 ─────────────────────
+  // 이 파일 안의 모든 localStorage 호출이 이 래퍼를 거친다(전역 localStorage를 가림).
+  // 브라우저 저장소는 주소(file:// / localhost / 127.0.0.1)마다 따로라 "복지포인트가 사라진 것처럼"
+  // 보이는 사고가 반복돼서, 원본을 서버 파일로 옮겼다. 어느 주소로 열어도 같은 데이터가 보인다.
+  //  - 쓰기: 브라우저에 쓰고, 같은 값을 서버로 PUT(키별로 순서 보장). 실패하면 dirty로 표시해 둔다.
+  //  - 시작(hydrate): 서버에 없는 키는 올리고(최초 이관), 서버와 다른 키는 서버 값을 따른다.
+  //    단, 서버 전송이 실패했던(dirty) 키는 브라우저 값이 더 최신이므로 서버로 올린다.
+  const localStorage = (function () {
+    const real = () => globalThis.localStorage;
+    const PREFIX = "hiline_welfare_";
+    const DIRTY_KEY = "hiline_welfare__dirty";
+    const SERVER = typeof location === "undefined" ? null
+      : /^https?:$/.test(location.protocol) ? location.origin
+      : location.protocol === "file:" ? "http://localhost:8787" : null;
+    const chains = new Map();
+    const listeners = [];
+    const status = { serverOk: false, lastSavedAt: null, error: null };
+
+    function syncable(k) {
+      return !!k && k.indexOf(PREFIX) === 0 && k !== DIRTY_KEY &&
+        k.indexOf("__corrupted_") < 0 && k.indexOf("__replaced_by_server") < 0;
+    }
+    function notify() { listeners.forEach((fn) => { try { fn(status); } catch (e) { console.error(e); } }); }
+    function getDirty() {
+      try { return new Set(JSON.parse(real().getItem(DIRTY_KEY) || "[]")); } catch { return new Set(); }
+    }
+    function setDirty(k, on) {
+      const d = getDirty();
+      if (on) d.add(k); else d.delete(k);
+      try { real().setItem(DIRTY_KEY, JSON.stringify([...d])); } catch { /* 무시 */ }
+    }
+    function putServer(k, value) {
+      const prev = chains.get(k) || Promise.resolve();
+      const p = prev
+        .then(() => fetch(`${SERVER}/__hiline/store/${encodeURIComponent(k)}`, {
+          method: "PUT", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: value,
+        }))
+        .then((r) => { if (!r.ok) throw new Error("서버 응답 " + r.status); })
+        .then(() => { setDirty(k, false); status.serverOk = true; status.error = null; status.lastSavedAt = new Date(); notify(); })
+        .catch((e) => { setDirty(k, true); status.serverOk = false; status.error = e.message; notify(); });
+      chains.set(k, p);
+      return p;
+    }
+    async function hydrate() {
+      if (!SERVER) { status.error = "서버 주소를 알 수 없음"; notify(); return status; }
+      let items;
+      try {
+        const r = await fetch(`${SERVER}/__hiline/store`, { cache: "no-store" });
+        if (!r.ok) throw new Error("서버 응답 " + r.status);
+        items = (await r.json()).items || {};
+      } catch (e) {
+        status.serverOk = false;
+        status.error = "도우미 서버에 연결하지 못했습니다(" + e.message + ")";
+        notify();
+        return status;
+      }
+      const dirty = getDirty();
+      const keys = new Set(Object.keys(items));
+      for (let i = 0; i < real().length; i++) { const k = real().key(i); if (syncable(k)) keys.add(k); }
+      const uploads = [];
+      keys.forEach((k) => {
+        const s = items[k];
+        const l = real().getItem(k);
+        if (s === undefined) { if (l != null) uploads.push(putServer(k, l)); return; } // 최초 이관
+        if (l === s) return;
+        if (l != null && dirty.has(k)) { uploads.push(putServer(k, l)); return; }       // 서버 전송 실패했던 최신 값
+        if (l != null) real().setItem(k + "__replaced_by_server", l);                   // 덮이는 브라우저 값은 따로 남김
+        real().setItem(k, s);
+      });
+      await Promise.all(uploads);
+      if (!uploads.length) { status.serverOk = true; status.error = null; notify(); }
+      return status;
+    }
+    return {
+      getItem: (k) => real().getItem(k),
+      setItem(k, v) {
+        real().setItem(k, v);
+        if (SERVER && syncable(k)) putServer(k, String(v));
+      },
+      removeItem: (k) => real().removeItem(k),
+      key: (i) => real().key(i),
+      get length() { return real().length; },
+      hydrate,
+      status,
+      onStatus: (fn) => { listeners.length = 0; listeners.push(fn); }, // 화면을 다시 열 때마다 옛 리스너 정리
+    };
+  })();
+
   const STORAGE_KEYS = {
     leave: "hiline_welfare_leave_v2",
     points: "hiline_welfare_points_v1",
@@ -1831,18 +1921,39 @@
   }
 
   // ── 초기화 ──────────────────────────────────────────────
+  // 서버 파일과 먼저 맞춘(hydrate) 뒤에 화면을 그린다 — 맞추기 전에 그리면 빈 캐시를 보고
+  // 빈 레코드를 만들어 저장해버릴 수 있다. 서버가 응답 못 하면 브라우저 저장소만으로 진행한다.
   function init(root) {
+    const loading = document.createElement("p");
+    loading.style.cssText = "color:#6b7280; font-size:13px;";
+    loading.textContent = "저장된 데이터를 불러오는 중...";
+    root.insertBefore(loading, root.firstChild);
+    const go = () => { loading.remove(); initScreen(root); };
+    localStorage.hydrate().then(go, (e) => { console.error(e); go(); });
+  }
+
+  function initScreen(root) {
     loadFromStorage();
 
-    // file://로 index.html을 직접 연 경우, http://localhost:8787과는 완전히 다른(별도)
-    // localStorage를 쓰기 때문에 실제 데이터가 하나도 안 보인다. 이걸 "데이터가 사라졌다"로
-    // 착각하고 다시 입력하거나 복구를 시도하는 사고를 막기 위해 경고를 띄운다.
-    if (typeof location !== "undefined" && location.protocol === "file:") {
-      const warn = document.createElement("div");
-      warn.style.cssText = "margin:0 0 12px; padding:10px 14px; background:#fffbeb; border:1px solid #fde68a; border-radius:6px; color:#92400e; font-size:13px;";
-      warn.innerHTML = "⚠ 지금 이 화면은 파일을 직접 열어(<code>file://</code>) 보고 있습니다. 이 방식은 실제 저장된 연차/복지포인트 데이터와 <b>완전히 다른 별도의 저장 공간</b>을 써서 여기서는 항상 비어있게 보입니다 — 데이터가 사라진 게 아닙니다. 다시 입력하지 말고 <code>start-server-now.bat</code>으로 연 <code>http://localhost:8787</code> 화면에서 확인해주세요.";
-      root.insertBefore(warn, root.firstChild);
+    // 저장 위치 상태 표시: 서버 파일에 저장되고 있으면 작게, 못 하고 있으면 눈에 띄게 경고한다.
+    // (서버가 꺼져 있으면 이 브라우저에만 저장돼서, 주소가 바뀌면 "사라진 것처럼" 보이게 된다.)
+    const storeBar = document.createElement("div");
+    storeBar.id = "wf-store-status";
+    root.insertBefore(storeBar, root.firstChild);
+    function renderStoreStatus(st) {
+      const t = st.lastSavedAt ? ` · 마지막 저장 ${st.lastSavedAt.toLocaleTimeString("ko-KR")}` : "";
+      if (st.serverOk) {
+        storeBar.style.cssText = "margin:0 0 8px; font-size:12px; color:#6b7280;";
+        storeBar.textContent = "저장 위치: 도우미 서버 파일(data/store)" + t;
+      } else {
+        storeBar.style.cssText = "margin:0 0 12px; padding:10px 14px; background:#fffbeb; border:1px solid #fde68a; border-radius:6px; color:#92400e; font-size:13px;";
+        storeBar.innerHTML = "⚠ 서버 파일에 저장하지 못하고 있습니다 — 지금은 <b>이 브라우저에만</b> 저장됩니다. <code>start-server-now.bat</code>으로 도우미 서버를 켠 뒤 이 화면을 새로고침하면 서버 파일로 이어서 저장됩니다." +
+          (st.error ? ` <span style="opacity:.7">(${escapeHtmlText(st.error)})</span>` : "");
+      }
     }
+    function escapeHtmlText(s) { return String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c])); }
+    localStorage.onStatus(renderStoreStatus);
+    renderStoreStatus(localStorage.status);
 
     const tabs = root.querySelectorAll(".wf-tab");
     const panels = {

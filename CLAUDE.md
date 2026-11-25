@@ -17,12 +17,19 @@
 - **화면을 여는 방법이 두 가지고, 제약이 다르다**:
   - 권장: `tools/helper-server/start-server-now.bat`(= `node server.js --open`) → 도우미 서버가
     프로젝트 폴더를 정적 서빙하고 `http://localhost:8787/`로 열린다. 서버가 이미 떠 있으면
-    브라우저만 연다. PDF 인쇄·IndexedDB·로컬 `fetch`가 전부 정상 동작.
+    브라우저만 연다. 단 떠 있는 서버의 코드 버전(`/__hiline/health`의 `version`)이 다르면, 작업 중이 아닐 때
+    옛 서버를 끄고 새 코드로 다시 띄운다 — **서버 코드를 고친 뒤엔 이 파일을 다시 실행하면 반영된다.**
+    PDF 인쇄·IndexedDB·로컬 `fetch`가 전부 정상 동작.
   - 기존: `index.html`을 파일로 직접 열기(`file://`) → 그대로 동작하지만, origin이 `null`
     (불투명 origin)이라 blob URL이 교차 출처가 되어 **PDF를 스크립트로 인쇄할 수 없고**,
     IndexedDB가 막히는 환경이 있으며, 로컬 `fetch`가 차단된다.
   - 새 기능을 만들 때 **두 방식 모두에서 동작하게 하고**, `http`에서만 되는 기능은
     `location.protocol`로 갈라 대체 경로와 안내를 준비할 것 (`tools/required-docs.js`의 인쇄 참고)
+- **연차/복지제도 데이터의 원본은 서버 파일**(`data/store/`, 도우미 서버가 `PUT /__hiline/store/<키>`로 저장,
+  덮어쓰기 전 값은 `data/store-backups/`에 보관). localStorage는 캐시일 뿐이다. 브라우저 저장소는 주소
+  (file:// / localhost / 127.0.0.1)마다 따로라서 예전엔 "데이터가 사라짐" 사고가 반복됐다. `data/`는
+  개인정보라 `.gitignore`에 있으니 절대 커밋하지 말 것. 중요한 사용자 데이터를 localStorage에만 두는
+  새 기능은 만들지 말고 같은 방식(서버 파일)을 쓸 것.
 - `index.html`을 `file://`로 직접 열면 브라우저가 로컬 파일에 대한 `fetch()`를 차단하므로,
   엑셀 서식 템플릿은 `fetch`로 불러오지 말고 base64로 인코딩해 `tools/templates/*-data.js`에
   `window.XXX_B64` 형태로 내장해두고 그걸 디코딩해서 쓴다 (`atob` + `Uint8Array`)
