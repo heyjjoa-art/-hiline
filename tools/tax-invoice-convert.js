@@ -8,7 +8,7 @@
   const DATA_START_ROW = 4; // 실제 4번째 줄부터 데이터 (1-indexed)
   const DATA_FONT = { name: "맑은 고딕", size: 10 };
 
-  const REMARK_TEXT = "입금계좌 - 국민은행 519701-01-220702";
+  const REMARK_TEXT = "입금계좌 : 국민은행 519701-01-220702";
 
   // file:// 로 index.html을 직접 열면 fetch()로 로컬 파일을 읽을 수 없어(브라우저 보안 제한),
   // 템플릿 xlsx를 base64로 인코딩해 tools/templates/template-data.js에 내장해두고 여기서 디코딩한다.
